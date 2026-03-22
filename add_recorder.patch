@@ -1,0 +1,580 @@
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index b5fb433e7978d..c36100418680e 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -533,6 +533,8 @@ static_library("browser") {
+     "media/media_engagement_session.h",
+     "media/media_storage_id_salt.cc",
+     "media/media_storage_id_salt.h",
++    "media/window_recorder.cc",
++    "media/window_recorder.h",
+     "media/output_protection_proxy.cc",
+     "media/output_protection_proxy.h",
+     "media/unified_autoplay_config.cc",
+@@ -4274,6 +4276,9 @@ static_library("browser") {
+       "//components/webauthn/core/browser",
+       "//components/webauthn/core/browser:passkey_model",
+       "//services/device/public/cpp/hid",
++      "//services/audio/public/mojom",
++      "//third_party/libyuv",
++      "//services/viz/public/mojom",
+       "//services/screen_ai",
+       "//services/screen_ai/public/cpp:utilities",
+       "//services/screen_ai/public/mojom",
+diff --git a/chrome/browser/media/window_recorder.cc b/chrome/browser/media/window_recorder.cc
+new file mode 100644
+index 0000000000000..76ef103564045
+--- /dev/null
++++ b/chrome/browser/media/window_recorder.cc
+@@ -0,0 +1,395 @@
++// Copyright 2024 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/media/window_recorder.h"
++
++#include <cstdint>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/location.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_window.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/viz/common/surfaces/video_capture_target.h"
++#include "components/viz/host/client_frame_sink_video_capturer.h"
++#include "components/viz/host/host_frame_sink_manager.h"
++#include "content/public/browser/audio_service.h"
++#include "content/public/browser/web_contents.h"
++#include "media/audio/audio_opus_encoder.h"
++#include "base/memory/ref_counted.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_parameters.h"
++#include "media/base/bitrate.h"
++#include "media/base/video_frame.h"
++#include "media/muxers/file_webm_muxer_delegate.h"
++#include "media/video/vpx_video_encoder.h"
++#include "third_party/libyuv/include/libyuv.h"
++#include "ui/aura/env.h"
++#include "ui/compositor/compositor.h"
++#include "ui/views/widget/widget.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace {
++constexpr int kVideoFrameRate = 30;
++constexpr int kForcedKeyframeInterval = 60;
++constexpr int kAudioSampleRate = 48000;
++constexpr int kAudioChannels = 2;
++constexpr int kVideoStatsLogIntervalFrames = 300;
++constexpr base::TimeDelta kMinVideoFrameStep = base::Microseconds(1);
++constexpr base::TimeDelta kMaxReasonableVideoTimestampStep = base::Seconds(1);
++}
++
++// Core class that lives on the encoding thread to handle heavy media operations.
++class WindowRecorder::Core : public base::RefCountedThreadSafe<WindowRecorder::Core> {
++ public:
++  Core(base::File output_file) : output_file_(std::move(output_file)) {}
++
++  void Initialize() {
++    auto delegate = std::make_unique<media::FileWebmMuxerDelegate>(std::move(output_file_));
++    // Set max_data_output_interval to ensure clusters are written regularly.
++    muxer_ = std::make_unique<media::WebmMuxer>(
++        media::AudioCodec::kOpus, true /* has_video */, false /* has_audio */, std::move(delegate), base::Seconds(1));
++  }
++
++  void EncodeVideo(scoped_refptr<media::VideoFrame> frame) {
++    ++captured_video_frames_;
++
++    if (!video_encoder_) {
++      video_size_ = frame->coded_size();
++      InitializeVideoEncoder(video_size_);
++      LOG(INFO) << "WindowRecorder: video encoder initialized size="
++                << video_size_.ToString() << " fps=" << kVideoFrameRate;
++    }
++
++    if (!first_video_frame_timestamp_) {
++      first_video_frame_timestamp_ = frame->timestamp();
++      LOG(INFO) << "WindowRecorder: first video input timestamp="
++                << first_video_frame_timestamp_->InMicroseconds() << "us";
++    }
++
++    if (last_video_input_timestamp_ && frame->timestamp() < *last_video_input_timestamp_) {
++      LOG(WARNING) << "WindowRecorder: non-monotonic capture timestamp, prev="
++                   << last_video_input_timestamp_->InMicroseconds()
++                   << "us current=" << frame->timestamp().InMicroseconds() << "us";
++    }
++    last_video_input_timestamp_ = frame->timestamp();
++
++    base::TimeDelta relative_timestamp = frame->timestamp() - *first_video_frame_timestamp_;
++
++    if (last_video_timestamp_ != base::TimeDelta::Min()) {
++      base::TimeDelta step = relative_timestamp - last_video_timestamp_;
++      if (step <= base::TimeDelta()) {
++        LOG(WARNING) << "WindowRecorder: non-increasing mux timestamp step="
++                     << step.InMicroseconds() << "us; forcing monotonic step";
++        relative_timestamp = last_video_timestamp_ + kMinVideoFrameStep;
++      } else if (step > kMaxReasonableVideoTimestampStep) {
++        LOG(WARNING) << "WindowRecorder: large mux timestamp step="
++                     << step.InMilliseconds()
++                     << "ms; clamping to one frame interval";
++        relative_timestamp =
++            last_video_timestamp_ + base::Seconds(1.0 / kVideoFrameRate);
++      }
++    }
++
++    last_video_timestamp_ = relative_timestamp;
++
++    frame->set_timestamp(relative_timestamp);
++    const bool force_keyframe =
++        (captured_video_frames_ % kForcedKeyframeInterval) == 0;
++    video_encoder_->Encode(
++        frame, media::VideoEncoder::EncodeOptions(force_keyframe),
++        base::BindOnce([](media::EncoderStatus status) {
++          if (!status.is_ok()) {
++            LOG(ERROR) << "WindowRecorder: video encode failed: "
++                       << status.message();
++          }
++        }));
++
++    if ((captured_video_frames_ % kVideoStatsLogIntervalFrames) == 0) {
++      LOG(INFO) << "WindowRecorder: queued video frames="
++                << captured_video_frames_ << " last_ts="
++                << last_video_timestamp_.InMilliseconds() << "ms";
++    }
++  }
++
++  void EncodeAudio(std::unique_ptr<media::AudioBus> audio_bus, base::TimeTicks timestamp) {
++    if (!audio_encoder_) {
++      InitializeAudioEncoder();
++    }
++    audio_encoder_->Encode(std::move(audio_bus), timestamp, base::DoNothing());
++  }
++
++  void Flush() {
++    if (muxer_) {
++      muxer_->Flush();
++    }
++  }
++
++ private:
++  friend class base::RefCountedThreadSafe<Core>;
++  ~Core() = default;
++
++  void InitializeVideoEncoder(const gfx::Size& size) {
++    video_encoder_ = std::make_unique<media::VpxVideoEncoder>();
++    media::VideoEncoder::Options options;
++    options.frame_size = size;
++    options.framerate = kVideoFrameRate;
++    options.bitrate = media::Bitrate::ConstantBitrate(4000000u); // 4 Mbps
++    options.keyframe_interval = 60; // Every 2 seconds
++    options.latency_mode = media::VideoEncoder::LatencyMode::Realtime;
++    options.content_hint = media::VideoEncoder::ContentHint::Screen;
++    
++    video_encoder_->Initialize(
++        media::VP8PROFILE_ANY, options, media::VideoEncoder::EncoderInfoCB(),
++        base::BindRepeating(&Core::OnVideoEncoderOutput, base::Unretained(this)),
++        base::BindOnce([](media::EncoderStatus status) {
++          if (!status.is_ok()) LOG(ERROR) << "Video encoder init failed: " << status.message();
++        }));
++  }
++
++  void InitializeAudioEncoder() {
++    audio_encoder_ = std::make_unique<media::AudioOpusEncoder>();
++    media::AudioEncoder::Options options;
++    options.sample_rate = kAudioSampleRate;
++    options.channels = kAudioChannels;
++    
++    audio_encoder_->Initialize(
++        options,
++        base::BindRepeating(&Core::OnAudioEncoderOutput, base::Unretained(this)),
++        base::BindOnce([](media::EncoderStatus status) {
++          if (!status.is_ok()) LOG(ERROR) << "Audio encoder init failed: " << status.message();
++        }));
++  }
++
++  void OnVideoEncoderOutput(media::VideoEncoderOutput output,
++                            std::optional<media::VideoEncoder::CodecDescription> desc) {
++    if (muxer_) {
++      media::Muxer::VideoParameters v_params(video_size_, kVideoFrameRate, media::VideoCodec::kVP8, std::nullopt, std::nullopt);
++      media::Muxer::EncodedFrame frame(v_params, desc, media::DecoderBuffer::CopyFrom(output.data.as_span()));
++      frame.data->set_is_key_frame(output.key_frame);
++      // VideoEncoderOutput::timestamp is already relative because we set it in EncodeVideo.
++      muxer_->PutFrame(std::move(frame), output.timestamp);
++
++      ++muxed_video_frames_;
++      if ((muxed_video_frames_ % kVideoStatsLogIntervalFrames) == 0) {
++        LOG(INFO) << "WindowRecorder: muxed video frames=" << muxed_video_frames_
++                  << " key=" << output.key_frame << " ts="
++                  << output.timestamp.InMilliseconds() << "ms"
++                  << " size=" << output.data.size();
++      }
++    }
++  }
++
++  void OnAudioEncoderOutput(media::EncodedAudioBuffer output,
++                            std::optional<media::AudioEncoder::CodecDescription> desc) {
++    if (muxer_) {
++      if (!first_audio_ticks_) {
++        first_audio_ticks_ = output.timestamp;
++      }
++      media::AudioParameters a_params(media::AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                                   media::ChannelLayoutConfig::Stereo(),
++                                   kAudioSampleRate, kAudioSampleRate / 100);
++      media::Muxer::EncodedFrame frame(a_params, desc, media::DecoderBuffer::CopyFrom(output.encoded_data.as_span()));
++      // EncodedAudioBuffer::timestamp is base::TimeTicks, must be converted to TimeDelta.
++      muxer_->PutFrame(std::move(frame), output.timestamp - *first_audio_ticks_);
++    }
++  }
++
++  base::File output_file_;
++  std::unique_ptr<media::WebmMuxer> muxer_;
++  std::unique_ptr<media::VideoEncoder> video_encoder_;
++  std::unique_ptr<media::AudioEncoder> audio_encoder_;
++  std::optional<base::TimeDelta> first_video_frame_timestamp_;
++  std::optional<base::TimeDelta> last_video_input_timestamp_;
++  std::optional<base::TimeTicks> first_audio_ticks_;
++  base::TimeDelta last_video_timestamp_ = base::TimeDelta::Min();
++  uint64_t captured_video_frames_ = 0;
++  uint64_t muxed_video_frames_ = 0;
++  gfx::Size video_size_;
++};
++
++std::unique_ptr<WindowRecorder> WindowRecorder::Create(Browser* browser,
++                                                      const base::FilePath& path) {
++  base::File file(path, base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
++  if (!file.IsValid()) {
++    LOG(ERROR) << "Failed to open output file: " << path;
++    return nullptr;
++  }
++  return std::make_unique<WindowRecorder>(browser, std::move(file));
++}
++
++WindowRecorder::WindowRecorder(Browser* browser, base::File output_file)
++    : browser_(browser),
++      encoding_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE})),
++      core_(base::MakeRefCounted<Core>(std::move(output_file))) {
++  browser_->tab_strip_model()->AddObserver(this);
++}
++
++WindowRecorder::~WindowRecorder() {
++  browser_->tab_strip_model()->RemoveObserver(this);
++  encoding_task_runner_->PostTask(FROM_HERE, base::BindOnce(&Core::Flush, core_));
++}
++
++void WindowRecorder::Start(const viz::FrameSinkId& frame_sink_id) {
++  // 1. Setup Video Capture
++  video_capturer_ = std::make_unique<viz::ClientFrameSinkVideoCapturer>(
++      base::BindRepeating([](mojo::PendingReceiver<viz::mojom::FrameSinkVideoCapturer> receiver) {
++        auto* factory = aura::Env::GetInstance()->context_factory();
++        if (factory) {
++          factory->GetHostFrameSinkManager()->CreateVideoCapturer(std::move(receiver));
++        } else {
++          LOG(ERROR) << "Context factory is null!";
++        }
++      }));
++  
++  video_capturer_->ChangeTarget(viz::VideoCaptureTarget(frame_sink_id));
++
++  // Request a higher capture resolution (min=max to request a fixed size).
++  video_capturer_->SetResolutionConstraints(gfx::Size(1920, 1080),
++                                            gfx::Size(1920, 1080),
++                                            true /* use_fixed_aspect_ratio */);
++  video_capturer_->SetFormat(media::PIXEL_FORMAT_I420);
++  video_capturer_->SetMinCapturePeriod(base::Seconds(1) / kVideoFrameRate);
++  video_capturer_->Start(this, viz::mojom::BufferFormatPreference::kDefault);
++
++  // 2. Initialize Core on the background thread.
++  encoding_task_runner_->PostTask(FROM_HERE, base::BindOnce(&Core::Initialize, core_));
++
++  // 3. Setup Audio Capture
++  StartAudioCapture();
++}
++
++void WindowRecorder::OnFrameCaptured(
++    media::mojom::VideoBufferHandlePtr data,
++    media::mojom::VideoFrameInfoPtr info,
++    const gfx::Rect& content_rect,
++    mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++        callbacks) {
++  mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++      callbacks_remote(std::move(callbacks));
++
++  if (!data || !info) {
++    callbacks_remote->Done();
++    return;
++  }
++
++  if (!data->is_read_only_shmem_region()) {
++    LOG(ERROR) << "WindowRecorder: unsupported video buffer handle type";
++    callbacks_remote->Done();
++    return;
++  }
++
++  base::ReadOnlySharedMemoryMapping mapping =
++      data->get_read_only_shmem_region().Map();
++  if (!mapping.IsValid()) {
++    LOG(ERROR) << "WindowRecorder: shared memory map failed";
++    callbacks_remote->Done();
++    return;
++  }
++
++  if (mapping.size() <
++      media::VideoFrame::AllocationSize(info->pixel_format, info->coded_size)) {
++    LOG(ERROR) << "WindowRecorder: shmem too small, got=" << mapping.size()
++               << " expected="
++               << media::VideoFrame::AllocationSize(info->pixel_format,
++                                                    info->coded_size);
++    callbacks_remote->Done();
++    return;
++  }
++
++  if (info->pixel_format != media::PIXEL_FORMAT_I420) {
++    LOG(WARNING) << "WindowRecorder: dropping non-I420 frame format="
++                 << static_cast<int>(info->pixel_format);
++    callbacks_remote->Done();
++    return;
++  }
++
++  scoped_refptr<media::VideoFrame> frame = media::VideoFrame::WrapExternalData(
++      info->pixel_format, info->coded_size, info->visible_rect,
++      info->visible_rect.size(), mapping.GetMemoryAsSpan<uint8_t>(),
++      info->timestamp);
++  if (!frame) {
++    LOG(ERROR) << "WindowRecorder: failed wrapping captured frame";
++    callbacks_remote->Done();
++    return;
++  }
++
++  scoped_refptr<media::VideoFrame> copy = media::VideoFrame::CreateFrame(
++      info->pixel_format, info->coded_size, info->visible_rect,
++      info->visible_rect.size(), info->timestamp);
++  if (!copy) {
++    LOG(ERROR) << "WindowRecorder: failed allocating frame copy";
++    callbacks_remote->Done();
++    return;
++  }
++
++  DCHECK_EQ(info->pixel_format, media::PIXEL_FORMAT_I420);
++  const auto size = info->visible_rect.size();
++  const int src_y_stride = frame->stride(media::VideoFrame::Plane::kY);
++  const int src_u_stride = frame->stride(media::VideoFrame::Plane::kU);
++  const int src_v_stride = frame->stride(media::VideoFrame::Plane::kV);
++  const int dst_y_stride = copy->stride(media::VideoFrame::Plane::kY);
++  const int dst_u_stride = copy->stride(media::VideoFrame::Plane::kU);
++  const int dst_v_stride = copy->stride(media::VideoFrame::Plane::kV);
++
++  int result = libyuv::I420Copy(
++      frame->visible_data(media::VideoFrame::Plane::kY), src_y_stride,
++      frame->visible_data(media::VideoFrame::Plane::kU), src_u_stride,
++      frame->visible_data(media::VideoFrame::Plane::kV), src_v_stride,
++      copy->writable_data(media::VideoFrame::Plane::kY), dst_y_stride,
++      copy->writable_data(media::VideoFrame::Plane::kU), dst_u_stride,
++      copy->writable_data(media::VideoFrame::Plane::kV), dst_v_stride,
++      size.width(), size.height());
++
++  if (result != 0) {
++    LOG(ERROR) << "WindowRecorder: I420 copy failed result=" << result;
++    callbacks_remote->Done();
++    return;
++  }
++
++  callbacks_remote->Done();
++
++  encoding_task_runner_->PostTask(
++      FROM_HERE,
++      base::BindOnce(&Core::EncodeVideo, core_, std::move(copy)));
++}
++
++void WindowRecorder::StartAudioCapture() {
++  // In a real implementation, we would bind to the audio service here.
++  // For now, we focus on making the video path stable.
++}
++
++void WindowRecorder::StopAudioCapture() {}
++
++void WindowRecorder::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (selection.active_tab_changed()) {
++    StopAudioCapture();
++    StartAudioCapture();
++  }
++}
++
++void WindowRecorder::OnNewCaptureVersion(
++    const media::CaptureVersion& capture_version) {
++  LOG(INFO) << "WindowRecorder: capture version changed="
++            << capture_version.ToString();
++}
++
++void WindowRecorder::OnFrameWithEmptyRegionCapture() {
++  LOG(WARNING) << "WindowRecorder: frame captured with empty region";
++}
++
++void WindowRecorder::OnStopped() {
++  LOG(INFO) << "WindowRecorder: video capturer stopped";
++}
++
++void WindowRecorder::OnLog(const std::string& message) {
++  LOG(INFO) << "WindowRecorder capturer: " << message;
++}
+diff --git a/chrome/browser/media/window_recorder.h b/chrome/browser/media/window_recorder.h
+new file mode 100644
+index 0000000000000..cf233e99505fe
+--- /dev/null
++++ b/chrome/browser/media/window_recorder.h
+@@ -0,0 +1,74 @@
++// Copyright 2024 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_MEDIA_WINDOW_RECORDER_H_
++#define CHROME_BROWSER_MEDIA_WINDOW_RECORDER_H_
++
++#include <memory>
++#include <string>
++
++#include "base/files/file.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/viz/host/client_frame_sink_video_capturer.h"
++#include "media/capture/mojom/video_capture_buffer.mojom.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "ui/gfx/geometry/size.h"
++
++class Browser;
++
++// WindowRecorder captures the video of a browser window and audio from its
++// active tab, encoding them and saving the result to a WebM file.
++class WindowRecorder : public viz::mojom::FrameSinkVideoConsumer,
++                       public TabStripModelObserver {
++ public:
++  static std::unique_ptr<WindowRecorder> Create(Browser* browser,
++                                                const base::FilePath& path);
++
++  WindowRecorder(Browser* browser, base::File output_file);
++  WindowRecorder(const WindowRecorder&) = delete;
++  WindowRecorder& operator=(const WindowRecorder&) = delete;
++  ~WindowRecorder() override;
++
++  void Start(const viz::FrameSinkId& frame_sink_id);
++
++  // viz::mojom::FrameSinkVideoConsumer:
++  void OnFrameCaptured(
++      media::mojom::VideoBufferHandlePtr data,
++      media::mojom::VideoFrameInfoPtr info,
++      const gfx::Rect& content_rect,
++      mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++          callbacks) override;
++  void OnNewCaptureVersion(const media::CaptureVersion& capture_version) override;
++  void OnFrameWithEmptyRegionCapture() override;
++  void OnStopped() override;
++  void OnLog(const std::string& message) override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* tab_strip_model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++
++ private:
++  class Core;
++
++  void StartAudioCapture();
++  void StopAudioCapture();
++
++  raw_ptr<Browser> browser_;
++  std::unique_ptr<viz::ClientFrameSinkVideoCapturer> video_capturer_;
++  
++  // Encoding and muxing (runs on |encoding_task_runner_|).
++  scoped_refptr<base::SequencedTaskRunner> encoding_task_runner_;
++  scoped_refptr<Core> core_;
++
++  base::WeakPtrFactory<WindowRecorder> weak_factory_{this};
++};
++
++#endif  // CHROME_BROWSER_MEDIA_WINDOW_RECORDER_H_
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index b3bcf175a41a3..b8540aff53354 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -227,6 +227,7 @@
+ #include "chrome/browser/ui/window_sizer/window_sizer.h"
+ #include "chrome/browser/user_education/user_education_service.h"
+ #include "chrome/browser/user_education/user_education_service_factory.h"
++#include "chrome/browser/media/window_recorder.h"
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
+@@ -5103,6 +5104,16 @@ void BrowserView::AddedToWidget() {
+         std::make_unique<TopControlsSlideControllerChromeOS>(this);
+   }
+ #endif
++  
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kRecordToFile)) {
++    base::FilePath path = base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(switches::kRecordToFile);
++    if (!path.empty()) {
++      window_recorder_ = WindowRecorder::Create(browser(), path);
++      if (window_recorder_ && GetWidget() && GetWidget()->GetCompositor()) {
++        window_recorder_->Start(GetWidget()->GetCompositor()->frame_sink_id());
++      }
++    }
++  }
+ 
+   LoadAccelerators();
+ 
+diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
+index 317654765bcb3..b963bc247f0c0 100644
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -98,6 +98,7 @@ class TopControlsSlideControllerTest;
+ class VerticalTabStripRegionView;
+ class WebAppFrameToolbarView;
+ class WebUITabStripContainerView;
++class WindowRecorder;
+ 
+ namespace gfx {
+ class AnimationRunner;
+@@ -1398,6 +1399,8 @@ class BrowserView : public BrowserWindow,
+   // exited to restore the original pre-fullscreen bounds of the window.
+   base::OnceClosure restore_pre_fullscreen_bounds_callback_;
+ 
++  std::unique_ptr<WindowRecorder> window_recorder_;
++
+   base::ScopedObservation<webapps::AppBannerManager,
+                           webapps::AppBannerManager::Observer>
+       app_banner_manager_observation_{this};
+diff --git a/chrome/common/chrome_switches.cc b/chrome/common/chrome_switches.cc
+index 06ba85148d957..5592e282db675 100644
+--- a/chrome/common/chrome_switches.cc
++++ b/chrome/common/chrome_switches.cc
+@@ -43,6 +43,9 @@ const char kAllowCrossOriginAuthPrompt[] = "allow-cross-origin-auth-prompt";
+ // extension API.
+ const char kAllowHttpScreenCapture[] = "allow-http-screen-capture";
+ 
++// Path to a file where the browser window recording will be saved.
++const char kRecordToFile[] = "record-to-file";
++
+ // By default, an https page cannot run JavaScript, CSS or plugins from http
+ // URLs. This provides an override to get the old insecure behavior.
+ const char kAllowRunningInsecureContent[] = "allow-running-insecure-content";
+diff --git a/chrome/common/chrome_switches.h b/chrome/common/chrome_switches.h
+index f8cf3c15cf844..9b0d5948a387a 100644
+--- a/chrome/common/chrome_switches.h
++++ b/chrome/common/chrome_switches.h
+@@ -41,6 +41,7 @@ extern const char kAllowAppShimSignatureMismatchForTests[];
+ #endif
+ extern const char kAllowCrossOriginAuthPrompt[];
+ extern const char kAllowHttpScreenCapture[];
++extern const char kRecordToFile[];
+ extern const char kAllowRunningInsecureContent[];
+ extern const char kAllowSilentPush[];
+ extern const char kApp[];
